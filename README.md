@@ -83,5 +83,8 @@ or tabular baselines on MNIST. Use `--baseline-suite core` and `--runs 1` for qu
 checks, and `--n-jobs` to control parallelism.
 
 ## Notes
-- Datasets are downloaded from OpenML on first use (MNIST, Fashion-MNIST, EMNIST, Covertype, HIGGS).
+- Datasets are downloaded on first use. Most remote datasets come from OpenML
+  (MNIST, Fashion-MNIST, Covertype, HIGGS, Adult, Credit Default), while
+  EMNIST Letters now falls back to `torchvision.datasets.EMNIST` if the OpenML
+  alias is unavailable.
 - HIGGS falls back to synthetic data if OpenML download fails.

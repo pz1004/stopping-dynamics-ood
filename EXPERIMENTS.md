@@ -12,7 +12,9 @@ This file documents dataset shifts and experimental settings used by
 - Near OOD:
   - `emnist`: EMNIST Letters (5,000 samples).
   - `rotated`: 90-degree rotation of the MNIST test set (5,000 samples).
-- If EMNIST download fails, the code falls back to `rotated`.
+- EMNIST is fetched from OpenML first; if that alias is unavailable, the code
+  falls back to `torchvision.datasets.EMNIST(split="letters")`. Only if both
+  sources fail does the code fall back to `rotated`.
 - Feature alignment: any OOD set is padded or truncated to match 784 features.
 
 ### Covertype (tabular)

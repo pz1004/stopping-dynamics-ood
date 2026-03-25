@@ -1,68 +1,37 @@
 """
 run_experiments.py - OOD Detection via Early-Stopping Dynamics in Tree Ensembles
 
-This module implements the experimental protocol for evaluating out-of-distribution
-(OOD) detection using early-stopping trajectory features from tree ensemble models.
-The core hypothesis is that OOD samples require more computation (deeper traversal)
-before confident predictions emerge, providing a natural uncertainty signal.
-
-Key Components:
----------------
-1. DATA LOADING: Benchmarks include MNIST (image), Covertype (tabular/ecological),
-   and HIGGS (tabular/physics). Each supports multiple distribution shift types:
-   - Far-OOD: Semantic/domain shift (disjoint label spaces)
-   - Near-OOD: Subtle covariate shifts (permutation, noise, missingness, subgroup)
-
-2. OOD DETECTION METHODS: Two categories of methods are evaluated:
-   - Trajectory-based (ours): LazyDepth, LazyVolatility, LazyFlips, LazyRhoStop
-   - Baselines: MSP, Entropy, IsolationForest, kNN, LOF, Mahalanobis, Deep Ensembles
-
-3. EVALUATION METRICS:
-   - Threshold-free: AUROC, FPR@95%TPR
-   - Operating-point: Threshold stability, cross-OOD transfer, expected false alarm rates
-
-4. ANALYSIS PIPELINES:
-   - Main metrics computation across multiple runs
-   - Hyperparameter sweep for alpha_stop (RF) and gamma (GBM)
-   - Diagnostic feature separation and transfer probe analysis
-
-Usage:
-------
-    # Run full experimental suite
-    python run_experiments.py --all --baseline-suite extended --runs 10
-
-    # Run single benchmark with specific Near-OOD
-    python run_experiments.py --benchmark covertype --tabular-near noise
-
-    # Run hyperparameter sweep only
-    python run_experiments.py --sweep --sweep-runs 5
-
-Reference:
-----------
-    "Early-Stopping Dynamics for Out-of-Distribution Detection in Tree Ensembles"
+This module implements the experimental protocol for evaluating out-of-
+distribution (OOD) detection using early-stopping trajectory features from tree
+ensemble models. It covers the original MNIST, Covertype, and HIGGS settings as
+well as the added Adult Income, Default of Credit Card Clients, and Breast
+Cancer Wisconsin tabular benchmarks.
 """
 
 import argparse
 import datetime
 import json
 from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 import pandas as pd
 import numpy as np
 import time
 import warnings
-from typing import Dict, Any, List, Tuple, Callable
+from typing import Dict, Any, List, Tuple, Callable, Sequence
 
 from scipy.ndimage import rotate
 from scipy.stats import ks_2samp
-from sklearn.datasets import fetch_openml
+from sklearn.compose import ColumnTransformer
+from sklearn.datasets import fetch_openml, load_breast_cancer
 from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, IsolationForest
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import roc_auc_score, roc_curve
 from sklearn.neural_network import MLPClassifier
-from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.neighbors import LocalOutlierFactor, NearestNeighbors
 from sklearn.svm import OneClassSVM
 from sklearn.covariance import LedoitWolf
@@ -72,6 +41,9 @@ from sklearn.decomposition import PCA
 from lazy_evaluation import LazyRFClassifier, LazyGBMClassifier
 
 warnings.filterwarnings("ignore")
+
+TABULAR_BENCHMARKS = ["covertype", "higgs", "adult", "credit_default", "breast_cancer"]
+BENCHMARK_CHOICES = ["mnist"] + TABULAR_BENCHMARKS
 
 # =============================================================================
 # GLOBAL CONFIGURATION: OOD Detection Method Specifications
@@ -319,6 +291,7 @@ class LazyParams:
         rf_prior: Prior pseudo-count for Bayesian confidence estimation.
         gbm_t_min: Minimum boosting rounds before considering early stop for GBM.
         gbm_gamma: Margin multiplier for GBM stopping criterion (higher = stricter).
+        gbm_check_every: Number of GBM stages between stopping checks.
     """
     rf_alpha_stop: float = 0.95
     rf_t_min: int = 10
@@ -326,6 +299,7 @@ class LazyParams:
     rf_prior: float = 1.0
     gbm_t_min: int = 10
     gbm_gamma: float = 3.0
+    gbm_check_every: int = 1
 
 
 @dataclass(frozen=True)
@@ -353,6 +327,35 @@ class BaselineConfig:
     gmm_components: int = 10
     pca_variance: float = 0.95
     include_mnist: bool = False
+
+
+@dataclass(frozen=True)
+class FusionAblationConfig:
+    """
+    Configuration for held-out fusion and dynamic-feature ablation experiments.
+
+    Attributes:
+        train_frac: Fraction of ID/OOD pair used to train the fusion model.
+        max_iter: Maximum iterations for logistic regression fusion models.
+    """
+    train_frac: float = 0.5
+    max_iter: int = 1000
+
+
+def _normalize_optional_depths(depth_values: List[int]) -> List[int | None]:
+    """Convert non-positive depth markers to None while preserving order."""
+    if not depth_values:
+        return [None]
+    normalized: List[int | None] = []
+    seen = set()
+    for raw_value in depth_values:
+        depth = None if int(raw_value) <= 0 else int(raw_value)
+        key = -1 if depth is None else depth
+        if key in seen:
+            continue
+        normalized.append(depth)
+        seen.add(key)
+    return normalized
 
 
 def _make_outdir(outdir: str | None, timestamp: str, bundle: bool = True) -> Path:
@@ -717,6 +720,155 @@ def compute_operating_points(task_results: pd.DataFrame, op_cfg: OperatingPointC
 
     return pd.DataFrame(rows)
 
+
+def _stratified_train_eval_idx(
+    y: np.ndarray,
+    train_frac: float,
+    seed: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Create a stratified train/eval split for held-out fusion experiments."""
+    y = np.asarray(y, dtype=int)
+    idx = np.arange(len(y))
+    if len(idx) <= 3:
+        return idx, np.array([], dtype=int)
+    train_frac = float(np.clip(train_frac, 0.1, 0.9))
+    train_idx, eval_idx = train_test_split(
+        idx,
+        train_size=train_frac,
+        stratify=y if len(np.unique(y)) > 1 else None,
+        random_state=seed,
+    )
+    return np.asarray(train_idx, dtype=int), np.asarray(eval_idx, dtype=int)
+
+
+def compute_fusion_ablation_metrics(task_results: pd.DataFrame, fusion_cfg: FusionAblationConfig) -> pd.DataFrame:
+    """
+    Evaluate held-out fusion and dynamic-feature ablation models on each run.
+
+    The analysis uses a stratified train/eval split of ID vs OOD pairs within a
+    single setting, then fits lightweight logistic regression models to test
+    whether dynamic trajectory features add complementary value to strong
+    baselines.
+    """
+    group_cols = ["run_id", "run_seed", "benchmark", "model", "mnist_near_ood"]
+    dynamic_cols = ["lazy_depth_norm", "lazy_volatility", "lazy_flips", "lazy_rho_stop"]
+    direct_specs = [
+        ("MSP", "baseline_msp", True),
+        ("MaxProb(Lazy)", "lazy_max_prob", True),
+        ("Mahalanobis", "baseline_maha", False),
+        ("KNN_Dist", "baseline_knn_dist", False),
+    ]
+    fusion_specs = [
+        ("DynamicOnly", dynamic_cols),
+        ("Dynamic+MaxProb", dynamic_cols + ["lazy_max_prob"]),
+        ("Dynamic+MSP", dynamic_cols + ["baseline_msp"]),
+        ("Dynamic+Mahalanobis", dynamic_cols + ["baseline_maha"]),
+        ("Dynamic+KNN_Dist", dynamic_cols + ["baseline_knn_dist"]),
+    ]
+    rows: List[Dict[str, Any]] = []
+
+    for keys, group in task_results.groupby(group_cols, dropna=False):
+        run_seed = int(keys[1])
+
+        for offset, ood_type in enumerate(("Far_OOD", "Near_OOD")):
+            pair = group[group["data_type"].isin(("ID", ood_type))].reset_index(drop=True)
+            if pair.empty or len(np.unique(pair["is_ood"])) < 2:
+                continue
+
+            y = pair["is_ood"].to_numpy(dtype=int)
+            train_idx, eval_idx = _stratified_train_eval_idx(y, fusion_cfg.train_frac, run_seed + 1009 * (offset + 1))
+            if eval_idx.size == 0:
+                continue
+
+            train_df = pair.iloc[train_idx].reset_index(drop=True)
+            eval_df = pair.iloc[eval_idx].reset_index(drop=True)
+            y_train = train_df["is_ood"].to_numpy(dtype=int)
+            y_eval = eval_df["is_ood"].to_numpy(dtype=int)
+            if len(np.unique(y_train)) < 2 or len(np.unique(y_eval)) < 2:
+                continue
+
+            for method_name, score_col, invert in direct_specs:
+                if score_col not in eval_df.columns:
+                    continue
+                score = eval_df[score_col].to_numpy(dtype=float)
+                if invert:
+                    score = -score
+                valid = np.isfinite(score)
+                if valid.sum() < 2 or len(np.unique(y_eval[valid])) < 2:
+                    continue
+                auroc = safe_auroc(y_eval[valid], score[valid])
+                fpr95 = fpr_at_tpr(y_eval[valid], score[valid]) if np.isfinite(auroc) else np.nan
+                rows.append(
+                    {
+                        "run_id": keys[0],
+                        "run_seed": keys[1],
+                        "benchmark": keys[2],
+                        "model": keys[3],
+                        "mnist_near_ood": keys[4],
+                        "ood_type": ood_type,
+                        "method": method_name,
+                        "analysis_type": "direct",
+                        "auroc": auroc,
+                        "fpr95": fpr95,
+                        "latency_ms_per_instance": np.nan,
+                        "n_samples": int(valid.sum()),
+                        "n_train": int(len(y_train)),
+                        "n_eval": int(valid.sum()),
+                    }
+                )
+
+            for method_name, feature_cols in fusion_specs:
+                if any(c not in pair.columns for c in feature_cols):
+                    continue
+
+                X_train = train_df[feature_cols].to_numpy(dtype=float)
+                X_eval = eval_df[feature_cols].to_numpy(dtype=float)
+                tr_ok = np.isfinite(X_train).all(axis=1)
+                ev_ok = np.isfinite(X_eval).all(axis=1)
+                X_train = X_train[tr_ok]
+                X_eval = X_eval[ev_ok]
+                y_train_valid = y_train[tr_ok]
+                y_eval_valid = y_eval[ev_ok]
+
+                if len(X_train) < 4 or len(X_eval) < 2:
+                    continue
+                if len(np.unique(y_train_valid)) < 2 or len(np.unique(y_eval_valid)) < 2:
+                    continue
+
+                try:
+                    scaler = StandardScaler().fit(X_train)
+                    X_train_scaled = scaler.transform(X_train)
+                    X_eval_scaled = scaler.transform(X_eval)
+                    clf = LogisticRegression(max_iter=fusion_cfg.max_iter, solver="lbfgs")
+                    clf.fit(X_train_scaled, y_train_valid)
+                    score = clf.predict_proba(X_eval_scaled)[:, 1]
+                except Exception as exc:
+                    warnings.warn(f"Fusion method '{method_name}' skipped: {exc}")
+                    continue
+
+                auroc = safe_auroc(y_eval_valid, score)
+                fpr95 = fpr_at_tpr(y_eval_valid, score) if np.isfinite(auroc) else np.nan
+                rows.append(
+                    {
+                        "run_id": keys[0],
+                        "run_seed": keys[1],
+                        "benchmark": keys[2],
+                        "model": keys[3],
+                        "mnist_near_ood": keys[4],
+                        "ood_type": ood_type,
+                        "method": method_name,
+                        "analysis_type": "logreg",
+                        "auroc": auroc,
+                        "fpr95": fpr95,
+                        "latency_ms_per_instance": np.nan,
+                        "n_samples": int(len(y_eval_valid)),
+                        "n_train": int(len(y_train_valid)),
+                        "n_eval": int(len(y_eval_valid)),
+                    }
+                )
+
+    return pd.DataFrame(rows)
+
 def expand_operating_points_with_priors(op_df: pd.DataFrame, priors: Tuple[float, ...]) -> pd.DataFrame:
     if op_df.empty:
         return op_df
@@ -747,7 +899,12 @@ def summarize_operating_points(op_df: pd.DataFrame, group_cols: List[str], metri
     return summary
 
 
-def summarize_and_save_reports(metrics_parts: List[pd.DataFrame], outdir: Path, timestamp: str) -> Tuple[Path, Path]:
+def summarize_and_save_reports(
+    metrics_parts: List[pd.DataFrame],
+    outdir: Path,
+    timestamp: str,
+    prefix: str = "ood_metrics",
+) -> Tuple[Path, Path]:
     """Aggregates per-run metrics, prints summaries, and saves CSV reports."""
     if not metrics_parts:
         raise ValueError("No metrics to summarize.")
@@ -756,7 +913,7 @@ def summarize_and_save_reports(metrics_parts: List[pd.DataFrame], outdir: Path, 
     if metrics_df.empty:
         raise ValueError("Metrics could not be computed.")
 
-    metrics_summary_path = outdir / f"phase2_ood_metrics_summary_{timestamp}.csv"
+    metrics_summary_path = outdir / f"phase2_{prefix}_summary_{timestamp}.csv"
     metrics_df.to_csv(metrics_summary_path, index=False)
 
     group_cols = ["benchmark", "model", "mnist_near_ood", "ood_type", "method"]
@@ -776,12 +933,103 @@ def summarize_and_save_reports(metrics_parts: List[pd.DataFrame], outdir: Path, 
     summary = _add_ci95(summary, "fpr95_mean", "fpr95_std", "fpr95_n", "fpr95_ci95")
     summary = _add_ci95(summary, "latency_mean", "latency_std", "latency_n", "latency_ci95")
 
-    across_path = outdir / f"phase2_ood_metrics_across_runs_{timestamp}.csv"
+    across_path = outdir / f"phase2_{prefix}_across_runs_{timestamp}.csv"
     summary.to_csv(across_path, index=False)
 
     print(f"Saved metrics summary to '{metrics_summary_path}'")
     print(f"Saved across-run summary to '{across_path}'")
     return metrics_summary_path, across_path
+
+
+def summarize_fusion_gain_reports(
+    fusion_parts: List[pd.DataFrame],
+    outdir: Path,
+    timestamp: str,
+) -> Tuple[Path, Path]:
+    """
+    Summarize held-out fusion gains against their matched baselines.
+
+    Produces a per-run delta table plus an across-run summary with win counts.
+    """
+    if not fusion_parts:
+        raise ValueError("No fusion metrics to summarize.")
+
+    fusion_df = pd.concat(fusion_parts, ignore_index=True)
+    if fusion_df.empty:
+        raise ValueError("Fusion metrics could not be computed.")
+
+    comparisons = {
+        "DynamicOnly": ["MSP", "MaxProb(Lazy)"],
+        "Dynamic+MaxProb": ["MaxProb(Lazy)"],
+        "Dynamic+MSP": ["MSP"],
+        "Dynamic+Mahalanobis": ["Mahalanobis"],
+        "Dynamic+KNN_Dist": ["KNN_Dist"],
+    }
+    key_cols = ["run_id", "run_seed", "benchmark", "model", "mnist_near_ood", "ood_type"]
+    pair_rows: List[Dict[str, Any]] = []
+
+    for keys, group in fusion_df.groupby(key_cols, dropna=False):
+        by_method = {method: row for method, row in group.set_index("method").iterrows()}
+        for fusion_method, baseline_methods in comparisons.items():
+            fusion_row = by_method.get(fusion_method)
+            if fusion_row is None:
+                continue
+            for baseline_method in baseline_methods:
+                baseline_row = by_method.get(baseline_method)
+                if baseline_row is None:
+                    continue
+                pair_rows.append(
+                    {
+                        "run_id": keys[0],
+                        "run_seed": keys[1],
+                        "benchmark": keys[2],
+                        "model": keys[3],
+                        "mnist_near_ood": keys[4],
+                        "ood_type": keys[5],
+                        "fusion_method": fusion_method,
+                        "baseline_method": baseline_method,
+                        "fusion_auroc": fusion_row["auroc"],
+                        "baseline_auroc": baseline_row["auroc"],
+                        "delta_auroc": fusion_row["auroc"] - baseline_row["auroc"],
+                        "fusion_fpr95": fusion_row["fpr95"],
+                        "baseline_fpr95": baseline_row["fpr95"],
+                        "delta_fpr95": fusion_row["fpr95"] - baseline_row["fpr95"],
+                        "win_auroc": bool(fusion_row["auroc"] > baseline_row["auroc"]),
+                        "win_fpr95": bool(fusion_row["fpr95"] < baseline_row["fpr95"]),
+                        "win_both": bool(
+                            (fusion_row["auroc"] > baseline_row["auroc"])
+                            and (fusion_row["fpr95"] < baseline_row["fpr95"])
+                        ),
+                    }
+                )
+
+    pair_df = pd.DataFrame(pair_rows)
+    if pair_df.empty:
+        raise ValueError("No matched fusion/baseline comparisons could be formed.")
+
+    raw_path = outdir / f"phase2_fusion_gain_pairs_{timestamp}.csv"
+    pair_df.to_csv(raw_path, index=False)
+
+    group_cols = ["benchmark", "model", "mnist_near_ood", "ood_type", "fusion_method", "baseline_method"]
+    summary = pair_df.groupby(group_cols, dropna=False).agg(
+        delta_auroc_mean=("delta_auroc", "mean"),
+        delta_auroc_std=("delta_auroc", "std"),
+        delta_auroc_n=("delta_auroc", "count"),
+        delta_fpr95_mean=("delta_fpr95", "mean"),
+        delta_fpr95_std=("delta_fpr95", "std"),
+        delta_fpr95_n=("delta_fpr95", "count"),
+        win_auroc_count=("win_auroc", "sum"),
+        win_fpr95_count=("win_fpr95", "sum"),
+        win_both_count=("win_both", "sum"),
+    ).reset_index()
+    summary = _add_ci95(summary, "delta_auroc_mean", "delta_auroc_std", "delta_auroc_n", "delta_auroc_ci95")
+    summary = _add_ci95(summary, "delta_fpr95_mean", "delta_fpr95_std", "delta_fpr95_n", "delta_fpr95_ci95")
+
+    summary_path = outdir / f"phase2_fusion_gain_summary_{timestamp}.csv"
+    summary.to_csv(summary_path, index=False)
+    print(f"Saved fusion gain pairs to '{raw_path}'")
+    print(f"Saved fusion gain summary to '{summary_path}'")
+    return raw_path, summary_path
 
 # =============================================================================
 # SECTION 1: Data Loading - Benchmark Datasets
@@ -790,6 +1038,8 @@ def summarize_and_save_reports(metrics_parts: List[pd.DataFrame], outdir: Path, 
 # - MNIST: Image classification, Far-OOD=Fashion-MNIST, Near-OOD=EMNIST/Rotated
 # - Covertype: Tabular forest cover prediction, Far-OOD=semantic shift (classes 4-7)
 # - HIGGS: Tabular physics classification, Far-OOD=permuted features
+# - Adult / Credit Default / Breast Cancer: Real-world tabular datasets with
+#   train-fitted preprocessing, Far-OOD=held-out high-shift subgroup, and configurable Near-OOD
 
 
 def get_mnist_benchmark(near_ood: str = "emnist", seed: int = 42) -> Tuple[np.ndarray, ...]:
@@ -823,8 +1073,7 @@ def get_mnist_benchmark(near_ood: str = "emnist", seed: int = 42) -> Tuple[np.nd
 
     X_ood_near = None
     try:
-        emnist = fetch_openml('EMNIST_Letters', as_frame=False, parser='auto')
-        X_emnist, y_emnist = emnist.data / 255.0, emnist.target.astype(int)
+        X_emnist, y_emnist = _load_emnist_letters_with_fallback()
         _, X_ood_near, _, y_ood_near = train_test_split(X_emnist, y_emnist, test_size=5000, stratify=y_emnist, random_state=seed)
     except Exception:
         near_ood = "rotated"
@@ -837,6 +1086,272 @@ def get_mnist_benchmark(near_ood: str = "emnist", seed: int = 42) -> Tuple[np.nd
     X_ood_far = align_features(X_ood_far, X_train.shape[1], "Fashion-MNIST")
     X_ood_near = align_features(X_ood_near, X_train.shape[1], "EMNIST/Rotated")
     return X_train, y_train, X_test, y_test, X_ood_far, y_ood_far, X_ood_near, y_ood_near
+
+
+def _make_dense_onehot_encoder() -> OneHotEncoder:
+    """Create a dense one-hot encoder across sklearn versions."""
+    try:
+        return OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+    except TypeError:
+        return OneHotEncoder(handle_unknown="ignore", sparse=False)
+
+
+def _fetch_openml_with_fallback(
+    candidates: Sequence[Dict[str, Any]],
+    dataset_label: str,
+    *,
+    as_frame: bool,
+    parser: str = "auto",
+):
+    """
+    Fetch an OpenML dataset using multiple identifiers.
+
+    This avoids brittle dependence on a single numeric dataset id when the same
+    dataset may also be reachable by name/version or by an older mirrored id.
+    """
+    errors: List[str] = []
+    for spec in candidates:
+        fetch_kwargs = dict(spec)
+        fetch_kwargs["as_frame"] = as_frame
+        fetch_kwargs["parser"] = parser
+        try:
+            return fetch_openml(**fetch_kwargs)
+        except Exception as exc:
+            errors.append(f"{spec}: {exc}")
+    joined = "; ".join(errors)
+    raise RuntimeError(f"Unable to fetch OpenML dataset '{dataset_label}'. Tried: {joined}")
+
+
+def _load_emnist_letters_with_fallback() -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Load EMNIST Letters with a torchvision fallback when the OpenML alias fails.
+
+    Returns:
+        Tuple (X, y) with flattened float32 pixels scaled to [0, 1].
+    """
+    errors: List[str] = []
+    try:
+        emnist = fetch_openml("EMNIST_Letters", as_frame=False, parser="auto")
+        return emnist.data.astype(np.float32) / 255.0, emnist.target.astype(int)
+    except Exception as exc:
+        errors.append(f"OpenML: {exc}")
+
+    try:
+        from torchvision.datasets import EMNIST
+    except Exception as exc:
+        errors.append(f"torchvision import: {exc}")
+        raise RuntimeError("EMNIST Letters could not be loaded. " + "; ".join(errors))
+
+    try:
+        root = Path.home() / ".cache" / "torchvision"
+        splits = [
+            EMNIST(root=str(root), split="letters", train=True, download=True),
+            EMNIST(root=str(root), split="letters", train=False, download=True),
+        ]
+        X_parts: List[np.ndarray] = []
+        y_parts: List[np.ndarray] = []
+        for split in splits:
+            X_parts.append(split.data.numpy().reshape(len(split.data), -1).astype(np.float32) / 255.0)
+            y_parts.append(split.targets.numpy().astype(int))
+        return np.concatenate(X_parts, axis=0), np.concatenate(y_parts, axis=0)
+    except Exception as exc:
+        errors.append(f"torchvision EMNIST: {exc}")
+        raise RuntimeError("EMNIST Letters could not be loaded. " + "; ".join(errors))
+
+
+def _ensure_tabular_frame(X: pd.DataFrame | np.ndarray) -> pd.DataFrame:
+    """Convert tabular input to a DataFrame while preserving existing column names."""
+    if isinstance(X, pd.DataFrame):
+        return X.copy().reset_index(drop=True)
+    return pd.DataFrame(X).reset_index(drop=True)
+
+
+def _encode_target_labels(y: Any) -> np.ndarray:
+    """Map target labels to consecutive integers for sklearn classifiers."""
+    y_series = pd.Series(y).reset_index(drop=True)
+    if pd.api.types.is_bool_dtype(y_series):
+        return y_series.astype(int).to_numpy(dtype=int)
+    if pd.api.types.is_numeric_dtype(y_series):
+        y_num = pd.to_numeric(y_series, errors="coerce")
+        if y_num.notna().all():
+            unique_vals = sorted(pd.unique(y_num))
+            if set(unique_vals).issubset({0, 1}):
+                return y_num.astype(int).to_numpy(dtype=int)
+    y_str = y_series.astype(str).str.strip()
+    labels = sorted(y_str.unique())
+    mapping = {label: idx for idx, label in enumerate(labels)}
+    return y_str.map(mapping).to_numpy(dtype=int)
+
+
+def _fit_tabular_preprocessor(
+    X_train_raw: pd.DataFrame | np.ndarray,
+) -> Tuple[ColumnTransformer, StandardScaler, np.ndarray]:
+    """Fit train-only preprocessing for numeric and categorical tabular features."""
+    X_train_df = _ensure_tabular_frame(X_train_raw)
+    numeric_cols = X_train_df.select_dtypes(include=[np.number]).columns.tolist()
+    categorical_cols = [c for c in X_train_df.columns if c not in numeric_cols]
+
+    transformers = []
+    if numeric_cols:
+        transformers.append(
+            (
+                "num",
+                Pipeline([("imputer", SimpleImputer(strategy="median"))]),
+                numeric_cols,
+            )
+        )
+    if categorical_cols:
+        transformers.append(
+            (
+                "cat",
+                Pipeline(
+                    [
+                        ("imputer", SimpleImputer(strategy="most_frequent")),
+                        ("onehot", _make_dense_onehot_encoder()),
+                    ]
+                ),
+                categorical_cols,
+            )
+        )
+    if not transformers:
+        raise ValueError("No usable features found for tabular preprocessing.")
+
+    preprocessor = ColumnTransformer(transformers, sparse_threshold=0.0)
+    X_train_proc = preprocessor.fit_transform(X_train_df)
+    scaler = StandardScaler().fit(X_train_proc)
+    return preprocessor, scaler, scaler.transform(X_train_proc)
+
+
+def _transform_tabular_with_preprocessor(
+    preprocessor: ColumnTransformer,
+    scaler: StandardScaler,
+    X_raw: pd.DataFrame | np.ndarray,
+) -> np.ndarray:
+    """Apply fitted tabular preprocessing to a new split."""
+    X_df = _ensure_tabular_frame(X_raw)
+    return scaler.transform(preprocessor.transform(X_df))
+
+
+def _resolve_subgroup_series(
+    X_df: pd.DataFrame,
+    subgroup_feature: str | int | Sequence[str | int] | None,
+) -> pd.Series:
+    """Return a numeric subgroup-defining feature with robust fallback behavior."""
+    if subgroup_feature is None:
+        candidates: List[str | int] = []
+    elif isinstance(subgroup_feature, (list, tuple)):
+        candidates = list(subgroup_feature)
+    else:
+        candidates = [subgroup_feature]
+
+    subgroup_key: str | int | None = None
+    lowered = {str(col).lower(): col for col in X_df.columns}
+    for candidate in candidates:
+        if candidate in X_df.columns:
+            subgroup_key = candidate
+            break
+        if isinstance(candidate, str):
+            resolved = lowered.get(candidate.lower())
+            if resolved is not None:
+                subgroup_key = resolved
+                break
+    if subgroup_key is None:
+        subgroup_series = pd.to_numeric(X_df.iloc[:, 0], errors="coerce")
+    else:
+        subgroup_series = pd.to_numeric(X_df[subgroup_key], errors="coerce")
+    median = subgroup_series.median()
+    fill_value = float(median) if np.isfinite(median) else 0.0
+    return subgroup_series.fillna(fill_value)
+
+
+def _build_generic_tabular_benchmark(
+    X_raw: pd.DataFrame | np.ndarray,
+    y_raw: Any,
+    seed: int,
+    near_ood: str,
+    near_noise_scale: float,
+    near_missing_rate: float,
+    dataset_label: str,
+    subgroup_feature: str | int | Sequence[str | int] | None,
+    train_size: int = 20000,
+    test_size: int = 5000,
+) -> Tuple[np.ndarray, ...]:
+    """
+    Build a tabular benchmark with train-only preprocessing and synthetic shifts.
+
+    Far-OOD is a held-out high-shift subgroup defined on a raw feature before
+    preprocessing. Near-OOD can be permutation, noise, missingness, or a milder
+    held-out subgroup; if the subgroup split is too small, the code falls back
+    to the synthetic permutation shift.
+    """
+    print(f"   [Data] Loading {dataset_label}...")
+    rng = np.random.default_rng(seed)
+    X_df = _ensure_tabular_frame(X_raw)
+    y = _encode_target_labels(y_raw)
+
+    X_ood_near_raw = None
+    y_ood_near_raw = None
+    subgroup_series = _resolve_subgroup_series(X_df, subgroup_feature)
+    subgroup_values = subgroup_series.to_numpy(dtype=float)
+    far_cut = float(np.quantile(subgroup_values, 0.85))
+    far_mask = subgroup_series > far_cut
+    if far_mask.sum() < 20 or (~far_mask).sum() < 20:
+        far_mask[:] = False
+
+    id_mask = ~far_mask
+    X_ood_far_raw = None
+    y_ood_far_raw = None
+    if far_mask.any():
+        X_ood_far_raw = X_df.loc[far_mask].reset_index(drop=True)
+        y_ood_far_raw = y[far_mask.to_numpy()]
+
+    if near_ood == "subgroup":
+        near_low = float(np.quantile(subgroup_values, 0.70))
+        near_mask = (subgroup_series > near_low) & (~far_mask)
+        if near_mask.sum() >= 20 and (~(far_mask | near_mask)).sum() >= 20:
+            X_ood_near_raw = X_df.loc[near_mask].reset_index(drop=True)
+            y_ood_near_raw = y[near_mask.to_numpy()]
+            id_mask = ~(far_mask | near_mask)
+        else:
+            near_ood = "permute"
+
+    X_id = X_df.loc[id_mask].reset_index(drop=True)
+    y_id = y[id_mask.to_numpy()]
+
+    X_train_raw, X_test_raw, y_train, y_test = _safe_train_test_split(
+        X_id,
+        y_id,
+        train_size=train_size,
+        test_size=test_size,
+        seed=seed,
+    )
+    preprocessor, scaler, X_train = _fit_tabular_preprocessor(X_train_raw)
+    X_test = _transform_tabular_with_preprocessor(preprocessor, scaler, X_test_raw)
+
+    if X_ood_far_raw is not None and len(X_ood_far_raw) > 0:
+        X_ood_far = _transform_tabular_with_preprocessor(preprocessor, scaler, X_ood_far_raw)
+        y_ood_far = np.asarray(y_ood_far_raw, dtype=int)
+        X_ood_far, y_ood_far = _sample_subset(X_ood_far, y_ood_far, size=test_size, seed=seed)
+    else:
+        X_ood_far = _apply_feature_permutation(X_test, rng)
+        y_ood_far = y_test.copy()
+
+    if near_ood == "subgroup" and X_ood_near_raw is not None:
+        X_ood_near = _transform_tabular_with_preprocessor(preprocessor, scaler, X_ood_near_raw)
+        y_ood_near = np.asarray(y_ood_near_raw, dtype=int)
+        X_ood_near, y_ood_near = _sample_subset(X_ood_near, y_ood_near, size=test_size, seed=seed)
+    elif near_ood == "noise":
+        X_ood_near = _apply_noise_shift(X_test, X_train, near_noise_scale, rng)
+        y_ood_near = y_test.copy()
+    elif near_ood == "missing":
+        imputer = SimpleImputer(strategy="median").fit(X_train)
+        X_ood_near = _apply_missingness(X_test, near_missing_rate, rng, imputer)
+        y_ood_near = y_test.copy()
+    else:
+        X_ood_near = _apply_feature_permutation(X_test, rng)
+        y_ood_near = y_test.copy()
+
+    return X_train, np.asarray(y_train, dtype=int), X_test, np.asarray(y_test, dtype=int), X_ood_far, np.asarray(y_ood_far, dtype=int), X_ood_near, np.asarray(y_ood_near, dtype=int)
 
 def get_covertype_benchmark(
     seed: int = 42,
@@ -977,6 +1492,105 @@ def get_higgs_benchmark(
         y_ood_near = y_test.copy()
 
     return X_train_imp, y_train, X_test_imp, y_test, X_ood_far, y_ood_far, X_ood_near, y_ood_near
+
+
+def get_adult_benchmark(
+    seed: int = 42,
+    near_ood: str = "missing",
+    near_noise_scale: float = 0.5,
+    near_missing_rate: float = 0.1,
+) -> Tuple[np.ndarray, ...]:
+    """
+    Load the Adult Income benchmark with mixed-type preprocessing.
+
+    Adult combines numeric and categorical census attributes. We fit one-hot
+    encoding and imputation on the ID train split only. Far-OOD is a held-out
+    high-age subgroup, while Near-OOD follows the same corruption/population
+    shift options used for the other tabular datasets.
+    """
+    adult = _fetch_openml_with_fallback(
+        [
+            {"data_id": 1590},
+            {"name": "adult", "version": 2},
+            {"name": "adult", "version": 1},
+        ],
+        "Adult Income",
+        as_frame=True,
+    )
+    return _build_generic_tabular_benchmark(
+        adult.data,
+        adult.target,
+        seed=seed,
+        near_ood=near_ood,
+        near_noise_scale=near_noise_scale,
+        near_missing_rate=near_missing_rate,
+        dataset_label="Adult Income",
+        subgroup_feature=["age", "Age", "AGE"],
+    )
+
+
+def get_credit_default_benchmark(
+    seed: int = 42,
+    near_ood: str = "missing",
+    near_noise_scale: float = 0.5,
+    near_missing_rate: float = 0.1,
+) -> Tuple[np.ndarray, ...]:
+    """
+    Load the Default of Credit Card Clients benchmark.
+
+    This benchmark is a real-world credit-risk dataset with mostly numeric
+    features. Far-OOD is a held-out high-credit-limit subgroup, while Near-OOD
+    uses the standard corruption or subgroup shift options.
+    """
+    credit = _fetch_openml_with_fallback(
+        [
+            {"data_id": 45020},
+            {"data_id": 42477},
+            {"name": "default-of-credit-card-clients", "version": 1},
+        ],
+        "Default of Credit Card Clients",
+        as_frame=True,
+    )
+    return _build_generic_tabular_benchmark(
+        credit.data,
+        credit.target,
+        seed=seed,
+        near_ood=near_ood,
+        near_noise_scale=near_noise_scale,
+        near_missing_rate=near_missing_rate,
+        dataset_label="Default of Credit Card Clients",
+        subgroup_feature=["LIMIT_BAL", "limit_bal", "X1", "x1"],
+        train_size=15000,
+        test_size=5000,
+    )
+
+
+def get_breast_cancer_benchmark(
+    seed: int = 42,
+    near_ood: str = "missing",
+    near_noise_scale: float = 0.5,
+    near_missing_rate: float = 0.1,
+) -> Tuple[np.ndarray, ...]:
+    """
+    Load the Wisconsin Breast Cancer benchmark from sklearn.
+
+    This adds a compact medical tabular dataset without relying on network
+    access for the benchmark source itself. Far-OOD is a held-out high-radius
+    subgroup, while Near-OOD uses the standard corruption or subgroup shifts.
+    """
+    dataset = load_breast_cancer(as_frame=True)
+    return _build_generic_tabular_benchmark(
+        dataset.data,
+        dataset.target,
+        seed=seed,
+        near_ood=near_ood,
+        near_noise_scale=near_noise_scale,
+        near_missing_rate=near_missing_rate,
+        dataset_label="Breast Cancer Wisconsin",
+        subgroup_feature="mean radius",
+        train_size=350,
+        test_size=150,
+    )
 
 # =============================================================================
 # SECTION 2: Baseline OOD Detection Methods
@@ -1388,14 +2002,13 @@ def _setup_benchmark_tasks(benchmark_filter: str, mnist_near: str, tabular_near:
     Returns a list of task dictionaries, each specifying a benchmark and
     Near-OOD variant to evaluate. When 'all' is specified, expands to all variants.
     """
-    benchmarks = ["mnist", "covertype", "higgs"]
     mnist_variants = ["emnist", "rotated"] if mnist_near in ("all", None) else [mnist_near]
     tabular_variants = (
         ["permute", "noise", "missing", "subgroup"] if tabular_near in ("all", None) else [tabular_near]
     )
 
     tasks = []
-    for name in (b for b in benchmarks if benchmark_filter is None or b == benchmark_filter):
+    for name in (b for b in BENCHMARK_CHOICES if benchmark_filter is None or b == benchmark_filter):
         if name == "mnist":
             tasks.extend([{"benchmark": name, "mnist_near_ood": near} for near in mnist_variants])
         else:
@@ -1425,6 +2038,9 @@ def _run_evaluation(
         "mnist": {"ID": "mnist", "Far_OOD": "fashion_mnist", "Near_OOD": task_info["mnist_near_ood"]},
         "covertype": {"ID": "covertype_1-3", "Far_OOD": "covertype_4-7", "Near_OOD": task_info["mnist_near_ood"]},
         "higgs": {"ID": "higgs", "Far_OOD": "permuted", "Near_OOD": task_info["mnist_near_ood"]},
+        "adult": {"ID": "adult", "Far_OOD": "held_out_subgroup", "Near_OOD": task_info["mnist_near_ood"]},
+        "credit_default": {"ID": "credit_default", "Far_OOD": "held_out_subgroup", "Near_OOD": task_info["mnist_near_ood"]},
+        "breast_cancer": {"ID": "breast_cancer", "Far_OOD": "held_out_subgroup", "Near_OOD": task_info["mnist_near_ood"]},
     }
 
     for dtype, (X_eval, y_eval) in eval_sets.items():
@@ -1516,6 +2132,7 @@ def run_phase_2(
     timestamp: str | None = None,
     lazy_params: LazyParams | None = None,
     baseline_cfg: BaselineConfig | None = None,
+    fusion_cfg: FusionAblationConfig | None = None,
     n_jobs: int = 16,
     op_cfg: OperatingPointConfig | None = None,
     save_instances: bool = False,
@@ -1533,7 +2150,7 @@ def run_phase_2(
     6. Optional operating-point analysis and instance-level diagnostics
 
     Args:
-        benchmark_filter: Run only this benchmark ('mnist', 'covertype', 'higgs')
+        benchmark_filter: Run only this benchmark from BENCHMARK_CHOICES
         mnist_near: Near-OOD variant for MNIST ('emnist', 'rotated', 'all')
         tabular_near: Near-OOD variant for tabular ('permute', 'noise', 'missing', 'subgroup', 'all')
         tabular_noise_scale: Noise scale for 'noise' Near-OOD
@@ -1543,6 +2160,7 @@ def run_phase_2(
         timestamp: Timestamp string for output naming
         lazy_params: LazyRF/LazyGBM hyperparameters
         baseline_cfg: Baseline method configuration
+        fusion_cfg: Held-out fusion/ablation configuration (None to skip)
         n_jobs: Parallelism for sklearn models
         op_cfg: Operating-point analysis configuration (None to skip)
         save_instances: Whether to save per-instance diagnostic files
@@ -1564,6 +2182,7 @@ def run_phase_2(
 
     benchmark_tasks = _setup_benchmark_tasks(benchmark_filter, mnist_near, tabular_near)
     metrics_parts: List[pd.DataFrame] = []
+    fusion_parts: List[pd.DataFrame] = []
     op_parts: List[pd.DataFrame] = []
     saved_instance_files: List[str] = []
     baseline_meta_records: List[Dict[str, Any]] = []
@@ -1630,6 +2249,7 @@ def run_phase_2(
                         base_model,
                         t_min=lazy_params.gbm_t_min,
                         gamma=lazy_params.gbm_gamma,
+                        check_every=lazy_params.gbm_check_every,
                     ).fit(X_train, y_train)
 
                 model_scores, model_latencies = _clone_baseline_maps(baseline_scores, baseline_latencies)
@@ -1671,10 +2291,28 @@ def run_phase_2(
                     saved_instance_files.append(str(instance_path))
 
                 metrics_parts.append(compute_ood_metrics(task_results))
+                if fusion_cfg is not None:
+                    fusion_parts.append(compute_fusion_ablation_metrics(task_results, fusion_cfg))
                 if op_cfg is not None:
                     op_parts.append(compute_operating_points(task_results, op_cfg))
 
     metrics_summary_path, across_path = summarize_and_save_reports(metrics_parts, outdir, timestamp)
+    fusion_summary_path = None
+    fusion_across_path = None
+    fusion_gain_pairs_path = None
+    fusion_gain_summary_path = None
+    if fusion_cfg is not None and fusion_parts:
+        fusion_summary_path, fusion_across_path = summarize_and_save_reports(
+            fusion_parts,
+            outdir,
+            timestamp,
+            prefix="fusion_ablation_metrics",
+        )
+        fusion_gain_pairs_path, fusion_gain_summary_path = summarize_fusion_gain_reports(
+            fusion_parts,
+            outdir,
+            timestamp,
+        )
     op_summary_path = None
     op_across_path = None
     op_priors_path = None
@@ -1733,6 +2371,7 @@ def run_phase_2(
         "runs": runs,
         "lazy_params": lazy_params.__dict__,
         "baseline_config": baseline_cfg.__dict__,
+        "fusion_config": (fusion_cfg.__dict__ if fusion_cfg is not None else None),
         "baseline_suite_methods": sorted(suite_methods),
         "baseline_subsample_records": baseline_meta_records,
         "n_jobs": n_jobs,
@@ -1740,6 +2379,10 @@ def run_phase_2(
         "saved_instance_files": saved_instance_files,
         "metrics_summary": str(metrics_summary_path),
         "metrics_across_runs": str(across_path),
+        "fusion_ablation_summary": str(fusion_summary_path) if fusion_summary_path else None,
+        "fusion_ablation_across_runs": str(fusion_across_path) if fusion_across_path else None,
+        "fusion_gain_pairs": str(fusion_gain_pairs_path) if fusion_gain_pairs_path else None,
+        "fusion_gain_summary": str(fusion_gain_summary_path) if fusion_gain_summary_path else None,
         "operating_points_summary": str(op_summary_path) if op_summary_path else None,
         "operating_points_across_runs": str(op_across_path) if op_across_path else None,
         "operating_points_priors": str(op_priors_path) if op_priors_path else None,
@@ -1927,6 +2570,8 @@ def run_threshold_sweep(
     timestamp: str,
     rf_alpha_stops: List[float],
     gbm_gammas: List[float],
+    gbm_check_everys: List[int],
+    gbm_gamma_for_check_sweep: float = 3.0,
     baseline_cfg: BaselineConfig | None = None,
     n_jobs: int = 16,
     runs: int = 1,
@@ -1945,6 +2590,8 @@ def run_threshold_sweep(
     Args:
         rf_alpha_stops: Alpha confidence thresholds to sweep for LazyRF
         gbm_gammas: Margin multipliers to sweep for LazyGBM
+        gbm_check_everys: GBM block-check intervals to sweep for lazy stopping
+        gbm_gamma_for_check_sweep: Fixed gamma used when sweeping GBM block checking
         runs: Number of runs per configuration (averaged)
 
     Returns:
@@ -2024,12 +2671,16 @@ def run_threshold_sweep(
                     for _, row in m[m["ood_type"] == ood_type].iterrows():
                         sweep_rows.append(
                             {
+                                "run_id": run_info["run_id"],
+                                "run_seed": run_info["run_seed"],
                                 "benchmark": row["benchmark"],
                                 "model": "RF",
                                 "mnist_near_ood": row["mnist_near_ood"],
                                 "ood_type": ood_type,
                                 "sweep_param": "rf_alpha_stop",
                                 "sweep_value": float(alpha),
+                                "gbm_gamma": np.nan,
+                                "gbm_check_every": np.nan,
                                 "method": row["method"],
                                 "auroc": row["auroc"],
                                 "fpr95": row["fpr95"],
@@ -2055,7 +2706,7 @@ def run_threshold_sweep(
                     n_jobs,
                 )
             for gamma in gbm_gammas:
-                lazy_gbm = LazyGBMClassifier(base_gbm, gamma=float(gamma)).fit(X_train, y_train)
+                lazy_gbm = LazyGBMClassifier(base_gbm, gamma=float(gamma), check_every=1).fit(X_train, y_train)
                 model_scores, model_latencies = _clone_baseline_maps(baseline_scores, baseline_latencies)
                 _add_leafknn_scores(model_scores, model_latencies, leaf_scores, leaf_lat)
                 inst = _concat_eval_results(
@@ -2079,12 +2730,65 @@ def run_threshold_sweep(
                     for _, row in m[m["ood_type"] == ood_type].iterrows():
                         sweep_rows.append(
                             {
+                                "run_id": run_info["run_id"],
+                                "run_seed": run_info["run_seed"],
                                 "benchmark": row["benchmark"],
                                 "model": "GBM",
                                 "mnist_near_ood": row["mnist_near_ood"],
                                 "ood_type": ood_type,
                                 "sweep_param": "gbm_gamma",
                                 "sweep_value": float(gamma),
+                                "gbm_gamma": float(gamma),
+                                "gbm_check_every": 1,
+                                "method": row["method"],
+                                "auroc": row["auroc"],
+                                "fpr95": row["fpr95"],
+                                "latency_ms_per_instance": row["latency_ms_per_instance"],
+                                "mean_depth_id": depth_id,
+                                "mean_depth_ood": depth_ood,
+                            }
+                        )
+
+            for check_every in gbm_check_everys:
+                check_every = int(max(1, check_every))
+                lazy_gbm = LazyGBMClassifier(
+                    base_gbm,
+                    gamma=float(gbm_gamma_for_check_sweep),
+                    check_every=check_every,
+                ).fit(X_train, y_train)
+                model_scores, model_latencies = _clone_baseline_maps(baseline_scores, baseline_latencies)
+                _add_leafknn_scores(model_scores, model_latencies, leaf_scores, leaf_lat)
+                inst = _concat_eval_results(
+                    _run_evaluation(
+                        "GBM",
+                        base_gbm,
+                        lazy_gbm,
+                        eval_sets,
+                        model_scores,
+                        model_latencies,
+                        suite_methods,
+                        run_info,
+                        task_info,
+                    )
+                )
+                m = compute_ood_metrics(inst)
+                for ood_type in ("Far_OOD", "Near_OOD"):
+                    pair = inst[inst["data_type"].isin(("ID", ood_type))]
+                    depth_id = _summ_depth(pair, "ID")
+                    depth_ood = _summ_depth(pair, ood_type)
+                    for _, row in m[m["ood_type"] == ood_type].iterrows():
+                        sweep_rows.append(
+                            {
+                                "run_id": run_info["run_id"],
+                                "run_seed": run_info["run_seed"],
+                                "benchmark": row["benchmark"],
+                                "model": "GBM",
+                                "mnist_near_ood": row["mnist_near_ood"],
+                                "ood_type": ood_type,
+                                "sweep_param": "gbm_check_every",
+                                "sweep_value": check_every,
+                                "gbm_gamma": float(gbm_gamma_for_check_sweep),
+                                "gbm_check_every": check_every,
                                 "method": row["method"],
                                 "auroc": row["auroc"],
                                 "fpr95": row["fpr95"],
@@ -2101,6 +2805,260 @@ def run_threshold_sweep(
     sweep_df.to_csv(out_path, index=False)
     print(f"Saved threshold sweep to '{out_path}'")
     return out_path
+
+
+def run_model_hparam_sweep(
+    benchmark_filter: str | None,
+    mnist_near: str,
+    tabular_near: str,
+    tabular_noise_scale: float,
+    tabular_missing_rate: float,
+    outdir: Path,
+    timestamp: str,
+    rf_n_estimators: List[int],
+    rf_max_depths: List[int | None],
+    gbm_n_estimators: List[int],
+    gbm_learning_rates: List[float],
+    gbm_max_depths: List[int],
+    lazy_params: LazyParams | None = None,
+    baseline_cfg: BaselineConfig | None = None,
+    n_jobs: int = 16,
+    runs: int = 1,
+) -> Tuple[Path, Path]:
+    """
+    Sweep base-model hyperparameters to test robustness of OOD conclusions.
+
+    The lazy stopping configuration is held fixed while the underlying RF and
+    GBM models vary in size and tree complexity.
+    """
+    sweep_rows = []
+    tasks = _setup_benchmark_tasks(benchmark_filter, mnist_near, tabular_near)
+    baseline_cfg = baseline_cfg or BaselineConfig()
+    lazy_params = lazy_params or LazyParams()
+    suite_methods = _baseline_suite_methods(baseline_cfg.suite)
+    n_jobs = _resolve_n_jobs(n_jobs)
+
+    def _summ_depth(pair: pd.DataFrame, dtype: str) -> float:
+        v = pair.loc[pair["data_type"] == dtype, "lazy_depth_norm"].to_numpy(dtype=float)
+        v = v[np.isfinite(v)]
+        return float(np.mean(v)) if len(v) else np.nan
+
+    def _append_rows(
+        inst: pd.DataFrame,
+        metrics_df: pd.DataFrame,
+        model_name: str,
+        task_info: Dict[str, Any],
+        run_info: Dict[str, int],
+        model_n_estimators: int,
+        model_max_depth: int | None,
+        model_learning_rate: float | None,
+    ) -> None:
+        for ood_type in ("Far_OOD", "Near_OOD"):
+            pair = inst[inst["data_type"].isin(("ID", ood_type))]
+            depth_id = _summ_depth(pair, "ID")
+            depth_ood = _summ_depth(pair, ood_type)
+            for _, row in metrics_df[metrics_df["ood_type"] == ood_type].iterrows():
+                sweep_rows.append(
+                    {
+                        "run_id": run_info["run_id"],
+                        "run_seed": run_info["run_seed"],
+                        "benchmark": task_info["benchmark"],
+                        "model": model_name,
+                        "mnist_near_ood": task_info["mnist_near_ood"],
+                        "ood_type": ood_type,
+                        "method": row["method"],
+                        "auroc": row["auroc"],
+                        "fpr95": row["fpr95"],
+                        "latency_ms_per_instance": row["latency_ms_per_instance"],
+                        "mean_depth_id": depth_id,
+                        "mean_depth_ood": depth_ood,
+                        "model_n_estimators": int(model_n_estimators),
+                        "model_max_depth": (np.nan if model_max_depth is None else int(model_max_depth)),
+                        "model_learning_rate": (np.nan if model_learning_rate is None else float(model_learning_rate)),
+                        "rf_alpha_stop": (float(lazy_params.rf_alpha_stop) if model_name == "RF" else np.nan),
+                        "gbm_gamma": (float(lazy_params.gbm_gamma) if model_name == "GBM" else np.nan),
+                        "gbm_check_every": (int(lazy_params.gbm_check_every) if model_name == "GBM" else np.nan),
+                    }
+                )
+
+    for run_idx in range(runs):
+        run_info = {"run_id": run_idx + 1, "run_seed": 5252 + run_idx}
+        for task_info in tasks:
+            data = _load_benchmark_data(
+                task_info,
+                run_info["run_seed"],
+                tabular_noise_scale,
+                tabular_missing_rate,
+            )
+            X_train, y_train, X_id, y_id, X_ood_far, y_ood_far, X_ood_near, y_ood_near = data
+            eval_sets = _make_eval_sets(X_id, y_id, X_ood_far, y_ood_far, X_ood_near, y_ood_near)
+
+            baseline_scores, baseline_latencies, _baseline_meta = _prepare_baselines(
+                X_train,
+                y_train,
+                eval_sets,
+                suite_methods,
+                baseline_cfg,
+                run_info["run_seed"],
+                n_jobs,
+                task_info["benchmark"],
+            )
+
+            for n_estimators, max_depth in product(rf_n_estimators, rf_max_depths):
+                base_rf = RandomForestClassifier(
+                    n_estimators=int(n_estimators),
+                    max_depth=max_depth,
+                    n_jobs=n_jobs,
+                    random_state=run_info["run_seed"],
+                )
+                base_rf.fit(X_train, y_train)
+                lazy_rf = LazyRFClassifier(
+                    base_rf,
+                    alpha_stop=lazy_params.rf_alpha_stop,
+                    t_min=lazy_params.rf_t_min,
+                    block_size=lazy_params.rf_block_size,
+                    prior=lazy_params.rf_prior,
+                ).fit(X_train, y_train)
+
+                model_scores, model_latencies = _clone_baseline_maps(baseline_scores, baseline_latencies)
+                if "baseline_leafknn" in suite_methods:
+                    leaf_scores, leaf_lat = _fit_leaf_knn_baseline(
+                        base_rf,
+                        X_train,
+                        y_train,
+                        eval_sets,
+                        baseline_cfg,
+                        run_info["run_seed"],
+                        n_jobs,
+                    )
+                    _add_leafknn_scores(model_scores, model_latencies, leaf_scores, leaf_lat)
+
+                inst = _concat_eval_results(
+                    _run_evaluation(
+                        "RF",
+                        base_rf,
+                        lazy_rf,
+                        eval_sets,
+                        model_scores,
+                        model_latencies,
+                        suite_methods,
+                        run_info,
+                        task_info,
+                    )
+                )
+                metrics_df = compute_ood_metrics(inst)
+                _append_rows(inst, metrics_df, "RF", task_info, run_info, int(n_estimators), max_depth, None)
+
+            for n_estimators, learning_rate, max_depth in product(
+                gbm_n_estimators,
+                gbm_learning_rates,
+                gbm_max_depths,
+            ):
+                base_gbm = GradientBoostingClassifier(
+                    n_estimators=int(n_estimators),
+                    learning_rate=float(learning_rate),
+                    max_depth=int(max_depth),
+                    random_state=run_info["run_seed"],
+                )
+                base_gbm.fit(X_train, y_train)
+                lazy_gbm = LazyGBMClassifier(
+                    base_gbm,
+                    t_min=lazy_params.gbm_t_min,
+                    gamma=lazy_params.gbm_gamma,
+                    check_every=lazy_params.gbm_check_every,
+                ).fit(X_train, y_train)
+
+                model_scores, model_latencies = _clone_baseline_maps(baseline_scores, baseline_latencies)
+                if "baseline_leafknn" in suite_methods:
+                    leaf_scores, leaf_lat = _fit_leaf_knn_baseline(
+                        base_gbm,
+                        X_train,
+                        y_train,
+                        eval_sets,
+                        baseline_cfg,
+                        run_info["run_seed"],
+                        n_jobs,
+                    )
+                    _add_leafknn_scores(model_scores, model_latencies, leaf_scores, leaf_lat)
+
+                inst = _concat_eval_results(
+                    _run_evaluation(
+                        "GBM",
+                        base_gbm,
+                        lazy_gbm,
+                        eval_sets,
+                        model_scores,
+                        model_latencies,
+                        suite_methods,
+                        run_info,
+                        task_info,
+                    )
+                )
+                metrics_df = compute_ood_metrics(inst)
+                _append_rows(
+                    inst,
+                    metrics_df,
+                    "GBM",
+                    task_info,
+                    run_info,
+                    int(n_estimators),
+                    int(max_depth),
+                    float(learning_rate),
+                )
+
+    sweep_df = pd.DataFrame(sweep_rows).sort_values(
+        [
+            "benchmark",
+            "model",
+            "mnist_near_ood",
+            "ood_type",
+            "model_n_estimators",
+            "model_max_depth",
+            "model_learning_rate",
+            "method",
+        ]
+    )
+    raw_path = outdir / f"phase2_model_hparam_sweep_{timestamp}.csv"
+    sweep_df.to_csv(raw_path, index=False)
+
+    group_cols = [
+        "benchmark",
+        "model",
+        "mnist_near_ood",
+        "ood_type",
+        "method",
+        "model_n_estimators",
+        "model_max_depth",
+        "model_learning_rate",
+        "rf_alpha_stop",
+        "gbm_gamma",
+        "gbm_check_every",
+    ]
+    summary = sweep_df.groupby(group_cols, dropna=False).agg(
+        auroc_mean=("auroc", "mean"),
+        auroc_std=("auroc", "std"),
+        auroc_n=("auroc", "count"),
+        fpr95_mean=("fpr95", "mean"),
+        fpr95_std=("fpr95", "std"),
+        fpr95_n=("fpr95", "count"),
+        latency_mean=("latency_ms_per_instance", "mean"),
+        latency_std=("latency_ms_per_instance", "std"),
+        latency_n=("latency_ms_per_instance", "count"),
+        mean_depth_id_mean=("mean_depth_id", "mean"),
+        mean_depth_id_std=("mean_depth_id", "std"),
+        mean_depth_id_n=("mean_depth_id", "count"),
+        mean_depth_ood_mean=("mean_depth_ood", "mean"),
+        mean_depth_ood_std=("mean_depth_ood", "std"),
+        mean_depth_ood_n=("mean_depth_ood", "count"),
+    ).reset_index()
+    for metric in ("auroc", "fpr95", "latency", "mean_depth_id", "mean_depth_ood"):
+        summary = _add_ci95(summary, f"{metric}_mean", f"{metric}_std", f"{metric}_n", f"{metric}_ci95")
+
+    summary_path = outdir / f"phase2_model_hparam_sweep_across_runs_{timestamp}.csv"
+    summary.to_csv(summary_path, index=False)
+    print(f"Saved model hyperparameter sweep to '{raw_path}'")
+    print(f"Saved model hyperparameter sweep summary to '{summary_path}'")
+    return raw_path, summary_path
 
 
 # =============================================================================
@@ -2125,7 +3083,7 @@ Examples:
   python run_experiments.py --sweep --sweep-runs 3 --rf-alpha-stops 0.90 0.95 0.99
         """
     )
-    parser.add_argument("--benchmark", choices=["mnist", "covertype", "higgs"], help="Run a single benchmark.")
+    parser.add_argument("--benchmark", choices=BENCHMARK_CHOICES, help="Run a single benchmark.")
     parser.add_argument("--mnist-near", choices=["emnist", "rotated", "all"], default="all", help="Near-OOD for MNIST.")
     parser.add_argument(
         "--tabular-near",
@@ -2135,7 +3093,7 @@ Examples:
     )
     parser.add_argument("--tabular-noise-scale", type=float, default=0.5, help="Noise scale (relative to feature std).")
     parser.add_argument("--tabular-missing-rate", type=float, default=0.1, help="Missingness rate for near-OOD.")
-    parser.add_argument("--runs", type=int, default=10, help="Number of repeated runs.")
+    parser.add_argument("--runs", type=int, default=30, help="Number of repeated runs.")
     parser.add_argument("--n-jobs", type=int, default=16, help="Parallelism for RF/IsolationForest.")
     parser.add_argument("--outdir", type=str, default=None, help="Output directory (default: outputs/phase2_<timestamp>).")
     parser.add_argument("--timestamp", type=str, default=None, help="Timestamp tag for output naming.")
@@ -2157,8 +3115,17 @@ Examples:
     # Main run options
     parser.add_argument("--save-instances", action="store_true", help="Save per-instance diagnostic CSVs (compressed).")
     parser.add_argument("--save-instances-runs", type=int, default=3, help="How many runs to save per-instance data for.")
+    parser.add_argument(
+        "--skip-main-run",
+        action="store_true",
+        help="Skip the main multi-run protocol and execute only the requested sweep(s).",
+    )
     parser.add_argument("--rf-alpha-stop", type=float, default=0.95, help="LazyRF alpha_stop for the main run.")
     parser.add_argument("--gbm-gamma", type=float, default=3.0, help="LazyGBM gamma for the main run.")
+    parser.add_argument("--gbm-check-every", type=int, default=1, help="Check LazyGBM stopping rule every k boosting stages.")
+    parser.add_argument("--fusion-analysis", action="store_true", help="Run held-out fusion and dynamic ablation analysis.")
+    parser.add_argument("--fusion-train-frac", type=float, default=0.5, help="Train fraction for held-out fusion models.")
+    parser.add_argument("--fusion-max-iter", type=int, default=1000, help="Max iterations for logistic-regression fusion models.")
 
     # Diagnostics / analysis
     parser.add_argument("--analyze", action="store_true", help="Run diagnostics analysis on saved instance files.")
@@ -2175,12 +3142,26 @@ Examples:
     parser.add_argument("--sweep-runs", type=int, default=1, help="Number of runs for the sweep (default: 1).")
     parser.add_argument("--rf-alpha-stops", type=float, nargs="*", default=[0.80, 0.90, 0.95, 0.98, 0.99], help="Alpha stops for RF sweep.")
     parser.add_argument("--gbm-gammas", type=float, nargs="*", default=[1.0, 2.0, 3.0, 4.0, 6.0], help="Gammas for GBM sweep.")
+    parser.add_argument("--gbm-check-everys", type=int, nargs="*", default=[1, 5, 10], help="Stage-check intervals for GBM block-checking sweep.")
+
+    # Model hyperparameter sensitivity
+    parser.add_argument("--model-sweep", action="store_true", help="Run base-model hyperparameter sensitivity sweeps.")
+    parser.add_argument("--model-sweep-runs", type=int, default=1, help="Number of runs for the model sweep (default: 1).")
+    parser.add_argument("--rf-sweep-n-estimators", type=int, nargs="*", default=[100, 300], help="RF n_estimators grid.")
+    parser.add_argument("--rf-sweep-max-depths", type=int, nargs="*", default=[0, 10, 20], help="RF max_depth grid; use 0 for None.")
+    parser.add_argument("--gbm-sweep-n-estimators", type=int, nargs="*", default=[100, 300], help="GBM n_estimators grid.")
+    parser.add_argument("--gbm-sweep-learning-rates", type=float, nargs="*", default=[0.05, 0.1, 0.2], help="GBM learning_rate grid.")
+    parser.add_argument("--gbm-sweep-max-depths", type=int, nargs="*", default=[1, 3, 5], help="GBM weak-learner max_depth grid.")
 
     args = parser.parse_args()
     timestamp = args.timestamp or datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
     outdir = _make_outdir(args.outdir, timestamp, bundle=True)
 
-    lazy_params = LazyParams(rf_alpha_stop=args.rf_alpha_stop, gbm_gamma=args.gbm_gamma)
+    lazy_params = LazyParams(
+        rf_alpha_stop=args.rf_alpha_stop,
+        gbm_gamma=args.gbm_gamma,
+        gbm_check_every=args.gbm_check_every,
+    )
     baseline_cfg = BaselineConfig(
         suite=args.baseline_suite,
         subsample=args.baseline_subsample,
@@ -2199,6 +3180,11 @@ Examples:
     do_analyze = args.analyze or args.all
     do_sweep = args.sweep or args.all
     do_op = args.operating_points or args.all
+    do_fusion = args.fusion_analysis or args.all
+    do_model_sweep = args.model_sweep or args.all
+
+    if args.skip_main_run and (args.all or do_analyze or do_op or do_fusion or do_save_instances):
+        parser.error("--skip-main-run can only be used for standalone sweep/model-sweep commands.")
 
     op_cfg = None
     if do_op:
@@ -2209,22 +3195,32 @@ Examples:
             youden_cross=(not args.op_no_youden_cross),
         )
 
-    meta = run_phase_2(
-        benchmark_filter=args.benchmark,
-        mnist_near=args.mnist_near,
-        tabular_near=args.tabular_near,
-        tabular_noise_scale=args.tabular_noise_scale,
-        tabular_missing_rate=args.tabular_missing_rate,
-        runs=args.runs,
-        outdir=outdir,
-        timestamp=timestamp,
-        lazy_params=lazy_params,
-        baseline_cfg=baseline_cfg,
-        n_jobs=n_jobs,
-        op_cfg=op_cfg,
-        save_instances=do_save_instances,
-        save_instances_runs=args.save_instances_runs,
-    )
+    fusion_cfg = None
+    if do_fusion:
+        fusion_cfg = FusionAblationConfig(
+            train_frac=float(args.fusion_train_frac),
+            max_iter=int(args.fusion_max_iter),
+        )
+
+    meta = None
+    if not args.skip_main_run:
+        meta = run_phase_2(
+            benchmark_filter=args.benchmark,
+            mnist_near=args.mnist_near,
+            tabular_near=args.tabular_near,
+            tabular_noise_scale=args.tabular_noise_scale,
+            tabular_missing_rate=args.tabular_missing_rate,
+            runs=args.runs,
+            outdir=outdir,
+            timestamp=timestamp,
+            lazy_params=lazy_params,
+            baseline_cfg=baseline_cfg,
+            fusion_cfg=fusion_cfg,
+            n_jobs=n_jobs,
+            op_cfg=op_cfg,
+            save_instances=do_save_instances,
+            save_instances_runs=args.save_instances_runs,
+        )
 
     if do_analyze:
         if not meta.get("saved_instance_files"):
@@ -2244,7 +3240,29 @@ Examples:
             timestamp=timestamp,
             rf_alpha_stops=list(args.rf_alpha_stops),
             gbm_gammas=list(args.gbm_gammas),
+            gbm_check_everys=list(args.gbm_check_everys),
+            gbm_gamma_for_check_sweep=float(args.gbm_gamma),
             baseline_cfg=baseline_cfg,
             n_jobs=n_jobs,
             runs=args.sweep_runs,
+        )
+
+    if do_model_sweep:
+        run_model_hparam_sweep(
+            benchmark_filter=args.benchmark,
+            mnist_near=args.mnist_near,
+            tabular_near=args.tabular_near,
+            tabular_noise_scale=args.tabular_noise_scale,
+            tabular_missing_rate=args.tabular_missing_rate,
+            outdir=outdir,
+            timestamp=timestamp,
+            rf_n_estimators=[int(x) for x in args.rf_sweep_n_estimators],
+            rf_max_depths=_normalize_optional_depths([int(x) for x in args.rf_sweep_max_depths]),
+            gbm_n_estimators=[int(x) for x in args.gbm_sweep_n_estimators],
+            gbm_learning_rates=[float(x) for x in args.gbm_sweep_learning_rates],
+            gbm_max_depths=[int(x) for x in args.gbm_sweep_max_depths],
+            lazy_params=lazy_params,
+            baseline_cfg=baseline_cfg,
+            n_jobs=n_jobs,
+            runs=args.model_sweep_runs,
         )

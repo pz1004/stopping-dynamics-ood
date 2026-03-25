@@ -152,8 +152,8 @@ class LazyRFClassifier(BaseEstimator, ClassifierMixin):
             A dictionary containing the predictions and OOD statistics:
             - 'y_pred': Predicted class labels.
             - 'depths': Number of trees evaluated before stopping.
-            - 'volatility': Variance of the prediction probability distribution
-                          over the inference trajectory.
+            - 'volatility': Trace of the covariance of provisional class-
+                          probability vectors over the inference trajectory.
             - 'max_prob': The max probability of the final prediction.
             - 'rho_stop': The stopping confidence value.
             - 'flips': The number of times the leading class changed.
@@ -196,7 +196,7 @@ class LazyRFClassifier(BaseEstimator, ClassifierMixin):
             buffers["flip_counts"][active_idx[flips_mask]] += 1
             previous_leaders[active_idx] = current_leaders
 
-            # Track running mean and squared norm for variance proxy.
+            # Track running mean statistics for tr(Cov[p]) = E||p||^2 - ||Ep||^2.
             curr_probs = vote_counts_active / current_trees
             sum_p[active_idx] += curr_probs
             sum_sq_norm[active_idx] += np.sum(curr_probs**2, axis=1)
@@ -228,7 +228,7 @@ class LazyRFClassifier(BaseEstimator, ClassifierMixin):
             buffers["max_probs"][rem_idx] = np.max(probs_rem, axis=1)
             buffers["rho_stop"][rem_idx] = 1.0  # Completed full run.
 
-        # Convert running sums into a variance-like volatility metric.
+        # Convert running sums into tr(Cov[p]) over the provisional trajectory.
         mean_sq = sum_sq_norm / np.maximum(step_counts, 1)
         mean_p = sum_p / np.maximum(step_counts[:, None], 1)
         volatility = mean_sq - np.sum(mean_p**2, axis=1)
@@ -257,16 +257,21 @@ class LazyGBMClassifier(BaseEstimator, ClassifierMixin):
     gamma : float, default=3.0
         The threshold for the near-lossless stopping condition. A higher
         gamma makes early stopping less likely.
+    check_every : int, default=1
+        Number of boosting stages to accumulate before checking the stopping
+        criterion and recording trajectory statistics.
     """
     def __init__(self, 
                  estimator: GradientBoostingClassifier,
                  mode: str = 'near-lossless',
                  t_min: int = 10,
-                 gamma: float = 3.0):
+                 gamma: float = 3.0,
+                 check_every: int = 1):
         self.estimator = estimator
         self.mode = mode
         self.t_min = t_min
         self.gamma = gamma
+        self.check_every = check_every
 
     def fit(self, X: np.ndarray, y: np.ndarray = None) -> "LazyGBMClassifier":
         """
@@ -286,6 +291,7 @@ class LazyGBMClassifier(BaseEstimator, ClassifierMixin):
         self.n_classes_: int = self.estimator.n_classes_
         self.classes_: np.ndarray = self.estimator.classes_
         self.n_estimators: int = self.estimator.n_estimators
+        self.check_every = int(max(1, self.check_every))
         lr = self.estimator.learning_rate
 
         # Precompute per-stage bounds used by the near-lossless stopping test.
@@ -381,25 +387,28 @@ class LazyGBMClassifier(BaseEstimator, ClassifierMixin):
         previous_leaders = buffers["previous_leaders"]
         sum_p, sum_sq_norm, step_counts = buffers["sum_p"], buffers["sum_sq_norm"], buffers["step_counts"]
 
-        for t in range(self.n_estimators):
+        steps = list(range(0, self.n_estimators, self.check_every))
+        for t_start in steps:
             if not np.any(active_mask):
                 break
-            
+
+            t_end = min(t_start + self.check_every, self.n_estimators)
             active_idx = np.where(active_mask)[0]
             X_active = X[active_idx]
 
-            # Update logits with the trees from stage t.
-            stage_contrib = np.zeros((len(active_idx), n_classes))
-            if n_classes == 2:
-                tree = self.estimator.estimators_[t, 0]
-                pred = tree.predict(X_active) * self.estimator.learning_rate
-                stage_contrib[:, 1] = pred
-                stage_contrib[:, 0] = -pred
-            else:
-                for k in range(n_classes):
-                    tree = self.estimator.estimators_[t, k]
-                    stage_contrib[:, k] = tree.predict(X_active) * self.estimator.learning_rate
-            F[active_idx] += stage_contrib
+            # Update logits for the current block of boosting stages.
+            for t in range(t_start, t_end):
+                stage_contrib = np.zeros((len(active_idx), n_classes))
+                if n_classes == 2:
+                    tree = self.estimator.estimators_[t, 0]
+                    pred = tree.predict(X_active) * self.estimator.learning_rate
+                    stage_contrib[:, 1] = pred
+                    stage_contrib[:, 0] = -pred
+                else:
+                    for k in range(n_classes):
+                        tree = self.estimator.estimators_[t, k]
+                        stage_contrib[:, k] = tree.predict(X_active) * self.estimator.learning_rate
+                F[active_idx] += stage_contrib
 
             # Update trajectory statistics (flips, volatility).
             F_active = F[active_idx]
@@ -411,7 +420,7 @@ class LazyGBMClassifier(BaseEstimator, ClassifierMixin):
             buffers["flip_counts"][active_idx[flips_mask]] += 1
             previous_leaders[active_idx] = curr_leaders
 
-            # Track running mean and squared norm for variance proxy.
+            # Track running mean statistics for tr(Cov[p]) = E||p||^2 - ||Ep||^2.
             curr_probs = softmax(F_active, axis=1)
             sum_p[active_idx] += curr_probs
             sum_sq_norm[active_idx] += np.sum(curr_probs**2, axis=1)
@@ -420,14 +429,15 @@ class LazyGBMClassifier(BaseEstimator, ClassifierMixin):
             # Compute margins and apply near-lossless stopping rule.
             v_part = np.partition(F_active, -2, axis=1)
             margins = v_part[:, -1] - v_part[:, -2]
+            last_stage = t_end - 1
 
-            lossless_stop = (margins > 2 * self.R_vec[t])
+            lossless_stop = (margins > 2 * self.R_vec[last_stage])
             can_stop = lossless_stop
 
-            if self.mode == 'near-lossless' and self.V_vec[t] > _EPSILON:
-                score = (margins**2) / (2 * self.V_vec[t])
+            if self.mode == 'near-lossless' and self.V_vec[last_stage] > _EPSILON:
+                score = (margins**2) / (2 * self.V_vec[last_stage])
                 can_stop |= (score >= self.gamma)
-                # Map the near-lossless score to a [0, 1] confidence surrogate.
+                # Map the near-lossless score to a [0, 1] stopping-confidence surrogate.
                 rho_tilde = 1.0 - np.exp(-score)
             else:
                 rho_tilde = np.zeros_like(margins, dtype=float)
@@ -435,7 +445,7 @@ class LazyGBMClassifier(BaseEstimator, ClassifierMixin):
             # Treat lossless condition as full confidence.
             rho_tilde = np.where(lossless_stop, 1.0, rho_tilde)
                 
-            if t + 1 < self.t_min:
+            if t_end < self.t_min:
                 can_stop[:] = False
                 
             # Freeze outputs for samples that can stop now.
@@ -443,7 +453,7 @@ class LazyGBMClassifier(BaseEstimator, ClassifierMixin):
             if len(stop_idx_local) > 0:
                 stop_idx_global = active_idx[stop_idx_local]
                 buffers["final_preds"][stop_idx_global] = curr_leaders[stop_idx_local]
-                buffers["stopping_depths"][stop_idx_global] = t + 1
+                buffers["stopping_depths"][stop_idx_global] = t_end
                 buffers["rho_stop"][stop_idx_global] = rho_tilde[stop_idx_local]
                 
                 probs_stop = softmax(F[stop_idx_global], axis=1)
@@ -458,7 +468,7 @@ class LazyGBMClassifier(BaseEstimator, ClassifierMixin):
             buffers["final_preds"][rem_idx] = np.argmax(probs_rem, axis=1)
             buffers["max_probs"][rem_idx] = np.max(probs_rem, axis=1)
             
-        # Convert running sums into a variance-like volatility metric.
+        # Convert running sums into tr(Cov[p]) over the provisional trajectory.
         mean_sq = sum_sq_norm / np.maximum(step_counts, 1)
         mean_p = sum_p / np.maximum(step_counts[:, None], 1)
         volatility = mean_sq - np.sum(mean_p**2, axis=1)
